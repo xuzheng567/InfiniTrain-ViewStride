@@ -91,8 +91,10 @@ class Profiler {
       std::function<std::ostream &(int64_t)> get_os) const;
 
   mutable std::mutex mtx_;
+  mutable std::mutex file_mtx_;
   std::vector<KernelCallRecord> call_records_;
-  std::string current_tag_ = "Untagged";
+  // Match the calling thread's timing state; ranks may advance independently.
+  thread_local static inline std::string current_tag_ = "Untagged";
 
   // thread-local tracking
   thread_local static inline std::map<
