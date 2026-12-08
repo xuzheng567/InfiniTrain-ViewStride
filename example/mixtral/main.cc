@@ -355,11 +355,9 @@ void Train(const nn::parallel::Rank &rank) {
   }
 
 #ifdef PROFILE_MODE
-  if (rank.IsLastRank()) {
-    Profiler::Instance().Report("mixtral.report",
-                                Profiler::SortBy::kDeviceTimePercentage);
-    Profiler::Instance().PrintRecords("mixtral.records.log");
-  }
+  Profiler::Instance().Report("mixtral.report",
+                              Profiler::SortBy::kDeviceTimePercentage);
+  Profiler::Instance().PrintRecords("mixtral.records.log");
 #endif
 }
 
