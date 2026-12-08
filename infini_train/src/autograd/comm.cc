@@ -20,7 +20,7 @@ AllGather::AllGather(const nn::parallel::ProcessGroup *pg)
 std::vector<std::shared_ptr<Tensor>> AllGather::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = input_tensors[0]->Contiguous();
   auto output_shape = input->Dims();
   CHECK(!output_shape.empty());
   output_shape[0] *= pg_->GetGroupSize();
@@ -47,7 +47,7 @@ ReduceScatter::ReduceScatter(nn::parallel::comm::ReduceOpType reduce_op,
 std::vector<std::shared_ptr<Tensor>> ReduceScatter::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = input_tensors[0]->Contiguous();
   auto output_shape = input->Dims();
   CHECK(!output_shape.empty());
   CHECK_EQ(output_shape[0] % pg_->GetGroupSize(), 0);
@@ -74,7 +74,7 @@ AlltoAll::AlltoAll(const nn::parallel::ProcessGroup *pg)
 std::vector<std::shared_ptr<Tensor>> AlltoAll::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = input_tensors[0]->Contiguous();
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
                                          input->GetDevice());
   pg_->AlltoAll(output, input, false);
