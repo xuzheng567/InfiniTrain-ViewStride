@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <utility>
 
 #include "glog/logging.h"
@@ -251,6 +252,9 @@ void Profiler::Report(std::ostream &os, SortBy sort_by) const {
 }
 
 void Profiler::Report(const std::string &file_prefix, SortBy sort_by) const {
+  // Each rank writes the shared snapshot. Serialize file writers so an older
+  // snapshot cannot overwrite a newer rank report while it is being emitted.
+  std::lock_guard<std::mutex> file_lock(file_mtx_);
   std::map<int64_t, std::ofstream> file_map;
 
   auto get_stream = [&](int64_t rank) -> std::ostream & {
@@ -321,6 +325,7 @@ void Profiler::PrintRecords(std::ostream &os) const {
 }
 
 void Profiler::PrintRecords(const std::string &file_prefix) const {
+  std::lock_guard<std::mutex> file_lock(file_mtx_);
   std::map<int64_t, std::ofstream> file_map;
 
   auto get_stream = [&](int64_t rank) -> std::ostream & {
