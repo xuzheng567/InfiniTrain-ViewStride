@@ -246,6 +246,9 @@ DEFINE_validator(cp_comm_type, [](const char *, const std::string &value) {
 });
 
 void Train(const nn::parallel::Rank &rank) {
+#ifdef PROFILE_MODE
+  Profiler::Instance().SetRank(rank.GlobalRank());
+#endif
   using namespace nn::parallel;
 
   {

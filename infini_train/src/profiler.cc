@@ -85,11 +85,12 @@ void Profiler::EndRecord(const std::string &name, Device::DeviceType device) {
   int64_t host_us = 0, device_us = 0;
   int64_t peak_mem_mb = 0;
   std::string device_str = "cpu";
-  int rank = GetRank(device);
+  const int device_index = GetRank(device);
+  const int rank = current_rank_ >= 0 ? current_rank_ : device_index;
 
   if (device != Device::DeviceType::kCPU) {
     auto *impl = core::GetDeviceGuardImpl(device);
-    auto current_device = Device(device, static_cast<int8_t>(rank));
+    auto current_device = Device(device, static_cast<int8_t>(device_index));
     auto *stream = impl->GetStream(current_device);
 
     auto it = device_timing_map_.find(name);
@@ -139,9 +140,15 @@ void Profiler::Reset() {
   std::lock_guard<std::mutex> lock(mtx_);
   call_records_.clear();
   current_tag_ = "Untagged";
+  current_rank_ = -1;
 }
 
 void Profiler::SetTag(const std::string &tag) { current_tag_ = tag; }
+
+void Profiler::SetRank(int rank) {
+  CHECK_GE(rank, 0);
+  current_rank_ = rank;
+}
 
 void Profiler::ReportGroupedByRank(
     std::function<std::ostream &(int64_t)> get_os, SortBy sort_by) const {

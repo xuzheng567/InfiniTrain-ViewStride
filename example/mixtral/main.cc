@@ -134,6 +134,9 @@ DEFINE_validator(zero_stage, [](const char *, int32_t value) {
 });
 
 void Train(const nn::parallel::Rank &rank) {
+#ifdef PROFILE_MODE
+  Profiler::Instance().SetRank(rank.GlobalRank());
+#endif
   using namespace nn::parallel;
   const auto device_type = Device::ParseType(FLAGS_device).value();
 

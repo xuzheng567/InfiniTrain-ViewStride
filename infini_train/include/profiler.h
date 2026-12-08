@@ -80,6 +80,8 @@ class Profiler {
 
   void Reset();
   void SetTag(const std::string &tag);
+  // Attribute host and device records to the calling logical worker.
+  void SetRank(int rank);
 
  private:
   void RecordKernel(const std::string &name, const int &rank,
@@ -95,6 +97,7 @@ class Profiler {
   std::vector<KernelCallRecord> call_records_;
   // Match the calling thread's timing state; ranks may advance independently.
   thread_local static inline std::string current_tag_ = "Untagged";
+  thread_local static inline int current_rank_ = -1;
 
   // thread-local tracking
   thread_local static inline std::map<
