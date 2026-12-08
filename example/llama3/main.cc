@@ -767,6 +767,11 @@ void Train(const nn::parallel::Rank &rank) {
     nn::lora::SaveLoRAWeights(model, FLAGS_lora_save_path);
   }
 
+  // Keep this process alive until its final pipeline transfers have completed.
+  if (device.IsCUDA()) {
+    impl->SynchronizeDevice(device);
+  }
+
 #ifdef PROFILE_MODE
   Profiler::Instance().Report("llama3.report",
                               Profiler::SortBy::kDeviceTimePercentage);
