@@ -13,12 +13,14 @@
 
 #include "infini_train/include/autograd/topk.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
 #include "infini_train/include/nn/modules/transformer/mlp.h"
 #include "infini_train/include/nn/modules/transformer/moe/moe_layer.h"
+#include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
 #include "infini_train/include/nn/modules/transformer/moe/router.h"
 #include "infini_train/include/nn/modules/transformer/transformer.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
@@ -433,6 +435,42 @@ TEST_P(TransformerModuleTest, TopKRouterNormalization) {
               1e-5f);
   EXPECT_GT(sigmoid_probs[1], sigmoid_probs[0]);
   EXPECT_FLOAT_EQ(sigmoid_probs[2], 0.0f);
+}
+
+TEST_P(TransformerModuleTest, MoEPermutationSupportsColumnViews) {
+  const float token_data[] = {1, 10, 2, 20, 3, 30};
+  const float prob_data[] = {99,   0.1f, 0.2f, 99,   99,   0.3f,
+                             0.4f, 99,   99,   0.5f, 0.6f, 99};
+  const bool routing_data[] = {false, true,  false, false, false, false,
+                               true,  false, false, true,  true,  false};
+  auto tokens = std::make_shared<Tensor>(token_data, std::vector<int64_t>{3, 2},
+                                         DataType::kFLOAT32, GetDevice())
+                    ->RequiresGrad();
+  auto probs = std::make_shared<Tensor>(prob_data, std::vector<int64_t>{3, 4},
+                                        DataType::kFLOAT32, GetDevice())
+                   ->RequiresGrad();
+  Tensor cpu_map(std::vector<int64_t>{3, 4}, DataType::kBOOL, Device());
+  auto *map_data = static_cast<bool *>(cpu_map.DataPtr());
+  for (int64_t i = 0; i < 12; ++i) {
+    map_data[i] = routing_data[i];
+  }
+  auto routing = std::make_shared<Tensor>(cpu_map.To(GetDevice()));
+  auto local_probs = probs->Slice(1, 1, 3);
+  auto local_routing = routing->Slice(1, 1, 3);
+  ASSERT_FALSE(local_probs->IsContiguous());
+  ASSERT_FALSE(local_routing->IsContiguous());
+
+  auto result = nn::moe::Permute(tokens, local_probs, local_routing);
+  test::ExpectTensorFloatEqual(result.permuted_input,
+                               {1, 10, 3, 30, 2, 20, 3, 30});
+  test::ExpectTensorFloatEqual(result.permuted_probs, {0.1f, 0.5f, 0.4f, 0.6f});
+  result.permuted_input->Sum(0)
+      ->Sum(0)
+      ->Add(result.permuted_probs->Sum(0))
+      ->Backward();
+  test::ExpectTensorFloatEqual(tokens->grad(), {1, 1, 1, 1, 2, 2});
+  test::ExpectTensorFloatEqual(probs->grad(),
+                               {0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0});
 }
 
 INFINI_TRAIN_REGISTER_TEST(TransformerModuleTest);
