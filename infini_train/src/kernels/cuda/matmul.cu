@@ -179,6 +179,21 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype,
                                              grad_output->GetDevice());
 
+  if (grad_input->NumElements() == 0 || n == 0) {
+    if (grad_input->NumElements() != 0) grad_input->Fill(0.0f);
+    return grad_input;
+  }
+  const auto other_layout = GetMatrixLayout(*other);
+  const auto grad_layout = GetMatrixLayout(*grad_output_promoted);
+  if (!other_layout.supported || !grad_layout.supported) {
+    auto dense_other = other;
+    auto dense_grad = grad_output_promoted;
+    KernelLayoutGuard fallback("MatmulBackwardInput", false);
+    if (!other_layout.supported) fallback.Prepare(0, dense_other);
+    if (!grad_layout.supported) fallback.Prepare(1, dense_grad);
+    return MatmulBackwardInput(dense_other, dense_grad, input_dims);
+  }
+
   // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
   // read.
 
@@ -189,28 +204,31 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
   // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
   // n, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = grad_output_promoted->DataPtr(),
-                                        .ldb = static_cast<int>(n),
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? k * n : 0,
-                                        .stride_b = bs > 1 ? n * m : 0,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a = other_layout.transpose == GemmTranspose::kNoTranspose
+                         ? GemmTranspose::kTranspose
+                         : GemmTranspose::kNoTranspose,
+          .trans_b = grad_layout.transpose,
+          .m = static_cast<int>(k),
+          .n = static_cast<int>(m),
+          .k = static_cast<int>(n),
+          .A = other->DataPtr(),
+          .lda = static_cast<int>(other_layout.leading),
+          .B = grad_output_promoted->DataPtr(),
+          .ldb = static_cast<int>(grad_layout.leading),
+          .C = grad_input->DataPtr(),
+          .ldc = static_cast<int>(k),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? other_layout.batch_stride : 0,
+          .stride_b = bs > 1 ? grad_layout.batch_stride : 0,
+          .stride_c = bs > 1 ? m * k : 0,
+          .input_dtype = compute_dtype,
+          .output_dtype = output_dtype,
+      });
 
   return grad_input;
 }
@@ -257,6 +275,21 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   auto grad_other = std::make_shared<Tensor>(other_dims, output_dtype,
                                              grad_output->GetDevice());
 
+  if (grad_other->NumElements() == 0 || m == 0) {
+    if (grad_other->NumElements() != 0) grad_other->Fill(0.0f);
+    return grad_other;
+  }
+  const auto input_layout = GetMatrixLayout(*input1);
+  const auto grad_layout = GetMatrixLayout(*grad_output_promoted);
+  if (!input_layout.supported || !grad_layout.supported) {
+    auto dense_input = input1;
+    auto dense_grad = grad_output_promoted;
+    KernelLayoutGuard fallback("MatmulBackwardOther", false);
+    if (!input_layout.supported) fallback.Prepare(0, dense_input);
+    if (!grad_layout.supported) fallback.Prepare(1, dense_grad);
+    return MatmulBackwardOther(dense_input, dense_grad, other_dims);
+  }
+
   // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
   // read.
 
@@ -267,37 +300,41 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
   // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
   // k, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = grad_output_promoted->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input1->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * m : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a = grad_layout.transpose,
+          .trans_b = input_layout.transpose == GemmTranspose::kNoTranspose
+                         ? GemmTranspose::kTranspose
+                         : GemmTranspose::kNoTranspose,
+          .m = static_cast<int>(n),
+          .n = static_cast<int>(k),
+          .k = static_cast<int>(m),
+          .A = grad_output_promoted->DataPtr(),
+          .lda = static_cast<int>(grad_layout.leading),
+          .B = input1->DataPtr(),
+          .ldb = static_cast<int>(input_layout.leading),
+          .C = grad_other->DataPtr(),
+          .ldc = static_cast<int>(n),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? grad_layout.batch_stride : 0,
+          .stride_b = bs > 1 ? input_layout.batch_stride : 0,
+          .stride_c = bs > 1 ? n * k : 0,
+          .input_dtype = compute_dtype,
+          .output_dtype = output_dtype,
+      });
 
   return grad_other;
 }
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_MATMUL_KERNEL(kernel_name)                        \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_MATMUL_KERNEL(kernel_name)                   \
+  REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCUDA, \
+                          kernel_name,                             \
+                          infini_train::kernels::cuda::kernel_name)
 
 REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCUDA, MatmulForward,
                         infini_train::kernels::cuda::MatmulForward)

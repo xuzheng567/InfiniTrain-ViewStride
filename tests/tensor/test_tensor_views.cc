@@ -281,6 +281,60 @@ TEST_P(TensorViewTest, MatmulAcceptsTransposedAndPaddedBatchLayouts) {
   Oracle("bmm_right_grad", right->grad());
 }
 
+TEST_P(TensorViewTest, MatmulBackwardAcceptsPaddedGradientWithoutPacking) {
+  auto a = Sequence(GetDevice(), {2, 4, 3}, 0.125f, -0.5f)
+               ->Transpose(1, 2)
+               ->Detach()
+               ->RequiresGrad();
+  auto b = Sequence(GetDevice(), {2, 5, 4}, 0.0625f, 0.25f)
+               ->Transpose(1, 2)
+               ->Narrow(2, 1, 3)
+               ->Detach()
+               ->RequiresGrad();
+  auto seed = Sequence(GetDevice(), {2, 3, 5}, 0.03125f, 0.5f)->Narrow(2, 1, 3);
+  auto dense_a = a->DenseCopy()->RequiresGrad();
+  auto dense_b = b->DenseCopy()->RequiresGrad();
+  auto output = a->Matmul(b);
+  {
+    FeedbackCapture feedback;
+    output->Backward(seed);
+    if (GetDevice().type() == Device::DeviceType::kCUDA) {
+      for (const auto &event : feedback.events)
+        if (event.kernel == "MatmulBackwardInput" ||
+            event.kernel == "MatmulBackwardOther")
+          EXPECT_FALSE(event.materialized);
+    }
+  }
+  dense_a->Matmul(dense_b)->Backward(seed->DenseCopy());
+  Expect(a->grad(), Values(dense_a->grad()), 3e-5f);
+  Expect(b->grad(), Values(dense_b->grad()), 3e-5f);
+}
+
+TEST_P(TensorViewTest, StridedCopiesPreserveBitsForEveryElementWidth) {
+  for (auto dtype : {DataType::kUINT8, DataType::kUINT16, DataType::kUINT32,
+                     DataType::kUINT64}) {
+    const auto bytes = kDataTypeToSize.at(dtype);
+    std::vector<uint64_t> storage(24, 0xfedcba9876543210ULL);
+    auto *raw = reinterpret_cast<uint8_t *>(storage.data());
+    for (size_t i = 0; i < 24 * bytes; ++i)
+      raw[i] = static_cast<uint8_t>(i * 37);
+    Tensor cpu({2, 1, 3, 4}, dtype);
+    std::copy(raw, raw + 24 * bytes, static_cast<uint8_t *>(cpu.DataPtr()));
+    auto source = std::make_shared<Tensor>(cpu.To(GetDevice()));
+    auto packed =
+        source->Transpose(0, 2)->Slice(3, 0, 4, 2)->DenseCopy()->To(Device());
+    core::GetDeviceGuardImpl(GetDevice().type())
+        ->SynchronizeDevice(GetDevice());
+    const auto *actual = static_cast<const uint8_t *>(packed.DataPtr());
+    for (size_t row = 0; row < 3; ++row)
+      for (size_t batch = 0; batch < 2; ++batch)
+        for (size_t col = 0; col < 2; ++col)
+          for (size_t byte = 0; byte < bytes; ++byte)
+            EXPECT_EQ(actual[((row * 2 + batch) * 2 + col) * bytes + byte],
+                      raw[((batch * 3 + row) * 4 + col * 2) * bytes + byte]);
+  }
+}
+
 TEST_P(TensorViewTest,
        LinearAndLayerNormFallbackAreObservableAndDifferentiable) {
   auto original = Sequence(GetDevice(), {2, 4, 3}, 0.125f, -1)->RequiresGrad();
