@@ -223,6 +223,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                       q_size_local + 2 * kv_size_local)
                ->View({B, T, KV_local, D});
   if (config_.qk_layernorm) {
+    // Packed QKV slices have gaps between tokens; flattening may need a copy.
     auto q_shape = q->Dims();
     q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
             ->View(q_shape);

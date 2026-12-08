@@ -201,6 +201,7 @@ TEST_P(Qwen3ArchitectureTest, QwenStyleModelForward) {
   config.n_head = 4;
   config.n_kv_head = 2;
   config.n_embd = 32;
+  config.qk_layernorm = true;
 
   auto model = std::make_shared<nn::TransformerModel>(config);
   model->To(GetDevice());
@@ -211,6 +212,16 @@ TEST_P(Qwen3ArchitectureTest, QwenStyleModelForward) {
   auto output = (*model)({input});
   ASSERT_EQ(output.size(), 1);
   EXPECT_EQ(output[0]->Dims(), (std::vector<int64_t>{2, 4, config.vocab_size}));
+  output[0]->Sum(0)->Sum(0)->Sum(0)->Backward();
+  for (const auto &parameter : model->Parameters()) {
+    ASSERT_NE(parameter->grad(), nullptr);
+    EXPECT_EQ(parameter->grad()->Dims(), parameter->Dims());
+    auto gradient = parameter->grad()->To(Device(Device::DeviceType::kCPU, 0));
+    const auto *data = static_cast<const float *>(gradient.DataPtr());
+    for (int64_t i = 0; i < gradient.NumElements(); ++i) {
+      EXPECT_TRUE(std::isfinite(data[i]));
+    }
+  }
 }
 
 TEST_P(Qwen3ArchitectureTest, RotaryEmbeddingSupportsInterleavedAndHalfSplit) {
