@@ -16,6 +16,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
@@ -250,6 +251,117 @@ TEST_P(Qwen3ArchitectureTest, RotaryEmbeddingSupportsInterleavedAndHalfSplit) {
       half_split_q, {1.0f, 2.0f, 3.0f, 4.0f, -7.0f, -8.0f, 5.0f, 6.0f});
   test::ExpectTensorFloatEqual(
       half_split_k, {9.0f, 10.0f, 11.0f, 12.0f, -15.0f, -16.0f, 13.0f, 14.0f});
+}
+
+namespace {
+void ExpectClose(const std::shared_ptr<Tensor> &actual,
+                 const std::shared_ptr<Tensor> &expected, float tolerance) {
+  ASSERT_EQ(actual->Dims(), expected->Dims());
+  auto a = actual->To(Device()).To(DataType::kFLOAT32);
+  auto b = expected->To(Device()).To(DataType::kFLOAT32);
+  for (int64_t i = 0; i < a.NumElements(); ++i) {
+    EXPECT_NEAR(static_cast<const float *>(a.DataPtr())[i],
+                static_cast<const float *>(b.DataPtr())[i], tolerance)
+        << i;
+  }
+}
+std::shared_ptr<Tensor> Pattern(const std::vector<int64_t> &shape,
+                                Device device, DataType dtype) {
+  int64_t count = 1;
+  for (auto size : shape) count *= size;
+  std::vector<float> values(count);
+  for (int64_t i = 0; i < count; ++i) values[i] = (i % 17 - 8) * 0.07f;
+  auto input = std::make_shared<Tensor>(values.data(), shape,
+                                        DataType::kFLOAT32, device);
+  return std::make_shared<Tensor>(input->To(dtype))->RequiresGrad();
+}
+}  // namespace
+
+TEST_P(Qwen3ArchitectureTest, FourDimensionalPackedQKNormMatchesFlattened) {
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    if (GetDevice().type() == Device::DeviceType::kCPU &&
+        dtype == DataType::kBFLOAT16)
+      continue;
+    auto base = Pattern({2, 3, 6, 4}, GetDevice(), dtype);
+    auto reference = Pattern({2, 3, 6, 4}, GetDevice(), dtype);
+    nn::RMSNorm norm(4, 1e-5f, GetDevice());
+    nn::RMSNorm old_norm(4, 1e-5f, GetDevice());
+    auto view = base->Slice(2, 1, 5);
+    auto old_view = reference->Slice(2, 1, 5);
+    auto result = norm({view})[0];
+    auto expected =
+        old_norm({old_view->Reshape({24, 4})})[0]->View({2, 3, 4, 4});
+    ExpectClose(result, expected, 2e-5f);
+    auto seed = Pattern(result->Dims(), GetDevice(), DataType::kFLOAT32);
+    (result * seed)->Flatten()->Sum(0)->Backward();
+    (expected * seed)->Flatten()->Sum(0)->Backward();
+    ExpectClose(base->grad(), reference->grad(), 3e-4f);
+    ExpectClose(norm.Parameters()[0]->grad(), old_norm.Parameters()[0]->grad(),
+                3e-4f);
+  }
+}
+
+TEST_P(Qwen3ArchitectureTest, GroupedAttentionMatchesRepeatedKVGradients) {
+  for (int64_t kv_heads : {1, 2, 4}) {
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+      if (GetDevice().type() == Device::DeviceType::kCPU &&
+          dtype == DataType::kBFLOAT16)
+        continue;
+      AutocastGuard autocast(GetDevice().type(), dtype);
+      auto q = Pattern({2, 3, 4, 4}, GetDevice(), dtype);
+      auto k = Pattern({2, 5, kv_heads, 4}, GetDevice(), dtype);
+      auto v = Pattern({2, 5, kv_heads, 4}, GetDevice(), dtype);
+      auto qr = Pattern(q->Dims(), GetDevice(), dtype);
+      auto kr = Pattern(k->Dims(), GetDevice(), dtype);
+      auto vr = Pattern(v->Dims(), GetDevice(), dtype);
+      auto result =
+          ScaledDotProductAttention(q->Transpose(1, 2), k->Transpose(1, 2),
+                                    v->Transpose(1, 2), kv_heads, nullptr);
+      auto scores = qr->Transpose(1, 2)->Matmul(
+                        RepeatKVHeads(kr->Transpose(1, 2), 4 / kv_heads)
+                            ->Transpose(-2, -1)) *
+                    0.5f;
+      auto expected =
+          nn::function::Softmax(scores, -1)
+              ->Matmul(RepeatKVHeads(vr->Transpose(1, 2), 4 / kv_heads));
+      const float tolerance = dtype == DataType::kBFLOAT16 ? 0.006f : 3e-5f;
+      ExpectClose(result, expected, tolerance);
+      auto seed = Pattern(result->Dims(), GetDevice(), dtype);
+      (result * seed)->Flatten()->Sum(0)->Backward();
+      (expected * seed)->Flatten()->Sum(0)->Backward();
+      ExpectClose(q->grad(), qr->grad(), tolerance);
+      ExpectClose(k->grad(), kr->grad(), tolerance);
+      ExpectClose(v->grad(), vr->grad(), tolerance);
+    }
+  }
+}
+
+TEST_P(Qwen3ArchitectureTest, StridedBackwardMatchesAnalyticalGradients) {
+  auto base = Pattern({4, 6}, GetDevice(), DataType::kFLOAT32);
+  auto bias = Pattern({8}, GetDevice(), DataType::kFLOAT32);
+  auto x = base->Slice(1, 0, 6, 2)->Transpose(0, 1);
+  auto b = bias->Slice(0, 1, 8, 2);
+  auto seed = Pattern({4, 3}, GetDevice(), DataType::kFLOAT32);
+  auto result = (nn::function::Sin(x) + x * b)->Transpose(0, 1);
+  (result * seed)->Flatten()->Sum(0)->Backward();
+  std::vector<float> dx(24, 0.0f), db(8, 0.0f);
+  for (int64_t r = 0; r < 4; ++r) {
+    const float bv = ((2 * r + 1) % 17 - 8) * 0.07f;
+    for (int64_t c = 0; c < 3; ++c) {
+      const float xv = ((r * 6 + 2 * c) % 17 - 8) * 0.07f;
+      const float g = ((r * 3 + c) % 17 - 8) * 0.07f;
+      dx[r * 6 + 2 * c] = (std::cos(xv) + bv) * g;
+      db[2 * r + 1] += xv * g;
+    }
+  }
+  ExpectClose(base->grad(),
+              std::make_shared<Tensor>(dx.data(), base->Dims(),
+                                       DataType::kFLOAT32, GetDevice()),
+              2e-5f);
+  ExpectClose(bias->grad(),
+              std::make_shared<Tensor>(db.data(), bias->Dims(),
+                                       DataType::kFLOAT32, GetDevice()),
+              2e-5f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(Qwen3ArchitectureTest);
