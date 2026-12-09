@@ -5,10 +5,10 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
-#include "infini_train/include/datatype.h"
 
 namespace infini_train {
 class Tensor;
+enum class DataType : int8_t;
 }
 
 namespace infini_train::autograd {
