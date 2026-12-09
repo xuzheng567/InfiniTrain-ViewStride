@@ -23,8 +23,8 @@ namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> RotaryEmbeddingForward(
     const std::shared_ptr<Tensor> &x, const std::shared_ptr<Tensor> &freq,
     bool interleaved, bool head_major, DataType dtype) {
-  CHECK_EQ(x->Dtype(), DataType::kFLOAT32);
-  CHECK_EQ(dtype, DataType::kFLOAT32);
+  CHECK(x->Dtype() == DataType::kFLOAT32);
+  CHECK(dtype == DataType::kFLOAT32);
   const auto &s = x->Dims();
   const auto B = s[0], T = s[1], H = s[2], D = s[3];
   auto shape = head_major ? std::vector<int64_t>{B, H, T, D} : s;
@@ -60,8 +60,8 @@ std::vector<std::shared_ptr<Tensor>> RotaryEmbeddingBackward(
     const std::shared_ptr<Tensor> &x, const std::shared_ptr<Tensor> &freq,
     const std::shared_ptr<Tensor> &grad, bool interleaved, bool head_major,
     bool need_x, bool need_freq) {
-  CHECK_EQ(x->Dtype(), DataType::kFLOAT32);
-  CHECK_EQ(grad->Dtype(), DataType::kFLOAT32);
+  CHECK(x->Dtype() == DataType::kFLOAT32);
+  CHECK(grad->Dtype() == DataType::kFLOAT32);
   const auto &s = x->Dims();
   const auto B = s[0], T = s[1], H = s[2], D = s[3];
   auto dx =
