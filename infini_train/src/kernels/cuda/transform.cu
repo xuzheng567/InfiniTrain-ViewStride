@@ -6,6 +6,7 @@
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
+#include "infini_train/include/common/tensor_index.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -14,6 +15,192 @@
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
 namespace infini_train::kernels::cuda {
+
+namespace {
+struct RotaryShape {
+  int64_t batch, time, heads, dim;
+};
+
+template <typename X, typename Y>
+__global__ void RotaryForwardKernel(const X *x, const float *freq, Y *y,
+                                    common::TensorIndex xi,
+                                    common::TensorIndex fi, RotaryShape s,
+                                    bool interleaved, bool head_major) {
+  const int64_t half = s.dim / 2;
+  const int64_t count = s.batch * s.time * s.heads * half;
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t p = i % half, row = i / half;
+    const int64_t h = head_major ? (row / s.time) % s.heads : row % s.heads;
+    const int64_t t = head_major ? row % s.time : (row / s.heads) % s.time;
+    const int64_t b = row / (s.time * s.heads);
+    const int64_t left = interleaved ? 2 * p : p;
+    const int64_t right = interleaved ? 2 * p + 1 : p + half;
+    const int64_t base =
+        b * xi.strides[0] + t * xi.strides[1] + h * xi.strides[2];
+    const float a = common::cuda::Cast<float>(x[base + left * xi.strides[3]]);
+    const float v = common::cuda::Cast<float>(x[base + right * xi.strides[3]]);
+    const float c = freq[common::TensorIndexOffset(fi, t * s.dim + 2 * p)];
+    const float n = freq[common::TensorIndexOffset(fi, t * s.dim + 2 * p + 1)];
+    // Match the separate FP32 products/additions of the composition. Do not
+    // let contraction change the final BF16 rounding at halfway values.
+    y[row * s.dim + left] =
+        common::cuda::Cast<Y>(__fsub_rn(__fmul_rn(a, c), __fmul_rn(v, n)));
+    y[row * s.dim + right] =
+        common::cuda::Cast<Y>(__fadd_rn(__fmul_rn(a, n), __fmul_rn(v, c)));
+  }
+}
+
+template <typename G>
+__global__ void RotaryInputBackwardKernel(const G *grad, const float *freq,
+                                          float *dx, common::TensorIndex gi,
+                                          common::TensorIndex fi, RotaryShape s,
+                                          bool interleaved, bool head_major) {
+  const int64_t half = s.dim / 2;
+  const int64_t count = s.batch * s.time * s.heads * half;
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t p = i % half, row = i / half;
+    const int64_t h = row % s.heads, t = (row / s.heads) % s.time;
+    const int64_t b = row / (s.heads * s.time);
+    const int64_t left = interleaved ? 2 * p : p;
+    const int64_t right = interleaved ? 2 * p + 1 : p + half;
+    const int64_t base = b * gi.strides[0] +
+                         (head_major ? h * gi.strides[1] + t * gi.strides[2]
+                                     : t * gi.strides[1] + h * gi.strides[2]);
+    const float a =
+        common::cuda::Cast<float>(grad[base + left * gi.strides[3]]);
+    const float v =
+        common::cuda::Cast<float>(grad[base + right * gi.strides[3]]);
+    const float c = freq[common::TensorIndexOffset(fi, t * s.dim + 2 * p)];
+    const float n = freq[common::TensorIndexOffset(fi, t * s.dim + 2 * p + 1)];
+    dx[row * s.dim + left] = __fadd_rn(__fmul_rn(a, c), __fmul_rn(v, n));
+    dx[row * s.dim + right] = __fsub_rn(__fmul_rn(v, c), __fmul_rn(a, n));
+  }
+}
+
+template <typename X, typename G>
+__global__ void RotaryFrequencyBackwardKernel(const X *x, const G *grad,
+                                              float *df, common::TensorIndex xi,
+                                              common::TensorIndex gi,
+                                              RotaryShape s, bool interleaved,
+                                              bool head_major) {
+  const int64_t half = s.dim / 2;
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < s.time * half;
+       i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t t = i / half, p = i % half;
+    const int64_t left = interleaved ? 2 * p : p;
+    const int64_t right = interleaved ? 2 * p + 1 : p + half;
+    float dc = 0, dn = 0;
+    for (int64_t b = 0; b < s.batch; ++b) {
+      for (int64_t h = 0; h < s.heads; ++h) {
+        const int64_t xb = ((b * s.time + t) * s.heads + h) * s.dim;
+        const int64_t gb = (head_major ? (b * s.heads + h) * s.time + t
+                                       : (b * s.time + t) * s.heads + h) *
+                           s.dim;
+        const float a = common::cuda::Cast<float>(
+            x[common::TensorIndexOffset(xi, xb + left)]);
+        const float v = common::cuda::Cast<float>(
+            x[common::TensorIndexOffset(xi, xb + right)]);
+        const float ga = common::cuda::Cast<float>(
+            grad[common::TensorIndexOffset(gi, gb + left)]);
+        const float gv = common::cuda::Cast<float>(
+            grad[common::TensorIndexOffset(gi, gb + right)]);
+        dc += __fadd_rn(__fmul_rn(ga, a), __fmul_rn(gv, v));
+        dn += __fsub_rn(__fmul_rn(gv, a), __fmul_rn(ga, v));
+      }
+    }
+    df[2 * i] = dc;
+    df[2 * i + 1] = dn;
+  }
+}
+}  // namespace
+
+std::shared_ptr<Tensor> RotaryEmbeddingForward(
+    const std::shared_ptr<Tensor> &x, const std::shared_ptr<Tensor> &freq,
+    bool interleaved, bool head_major, DataType dtype) {
+  const auto &d = x->Dims();
+  const RotaryShape s{d[0], d[1], d[2], d[3]};
+  auto shape = head_major ? std::vector<int64_t>{d[0], d[2], d[1], d[3]} : d;
+  auto y = std::make_shared<Tensor>(shape, dtype, x->GetDevice());
+  if (x->NumElements() == 0) return y;
+  auto stream = dynamic_cast<core::cuda::CudaStream *>(
+                    core::GetDeviceGuardImpl(x->GetDevice().type())
+                        ->GetStream(x->GetDevice()))
+                    ->cuda_stream();
+  const int blocks = static_cast<int>(
+      std::min<int64_t>(65535, (x->NumElements() / 2 + 255) / 256));
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+      x->Dtype(),
+      [&]<typename X>() {
+        core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+            dtype,
+            [&]<typename Y>() {
+              RotaryForwardKernel<<<blocks, 256, 0, stream>>>(
+                  static_cast<const X *>(x->DataPtr()),
+                  static_cast<const float *>(freq->DataPtr()),
+                  static_cast<Y *>(y->DataPtr()), common::MakeTensorIndex(*x),
+                  common::MakeTensorIndex(*freq), s, interleaved, head_major);
+            },
+            "CUDA rotary output");
+      },
+      "CUDA rotary input");
+  return y;
+}
+
+std::vector<std::shared_ptr<Tensor>> RotaryEmbeddingBackward(
+    const std::shared_ptr<Tensor> &x, const std::shared_ptr<Tensor> &freq,
+    const std::shared_ptr<Tensor> &grad, bool interleaved, bool head_major,
+    bool need_x, bool need_freq) {
+  const auto &d = x->Dims();
+  const RotaryShape s{d[0], d[1], d[2], d[3]};
+  auto dx =
+      need_x ? std::make_shared<Tensor>(d, DataType::kFLOAT32, x->GetDevice())
+             : nullptr;
+  auto df = need_freq ? std::make_shared<Tensor>(
+                            freq->Dims(), DataType::kFLOAT32, x->GetDevice())
+                      : nullptr;
+  auto stream = dynamic_cast<core::cuda::CudaStream *>(
+                    core::GetDeviceGuardImpl(x->GetDevice().type())
+                        ->GetStream(x->GetDevice()))
+                    ->cuda_stream();
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+      grad->Dtype(),
+      [&]<typename G>() {
+        if (need_x && x->NumElements() != 0) {
+          const int blocks = static_cast<int>(
+              std::min<int64_t>(65535, (x->NumElements() / 2 + 255) / 256));
+          RotaryInputBackwardKernel<<<blocks, 256, 0, stream>>>(
+              static_cast<const G *>(grad->DataPtr()),
+              static_cast<const float *>(freq->DataPtr()),
+              static_cast<float *>(dx->DataPtr()),
+              common::MakeTensorIndex(*grad), common::MakeTensorIndex(*freq), s,
+              interleaved, head_major);
+        }
+        if (need_freq && freq->NumElements() != 0) {
+          const int blocks = static_cast<int>(
+              std::min<int64_t>(65535, (freq->NumElements() / 2 + 255) / 256));
+          core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+              x->Dtype(),
+              [&]<typename X>() {
+                RotaryFrequencyBackwardKernel<<<blocks, 256, 0, stream>>>(
+                    static_cast<const X *>(x->DataPtr()),
+                    static_cast<const G *>(grad->DataPtr()),
+                    static_cast<float *>(df->DataPtr()),
+                    common::MakeTensorIndex(*x), common::MakeTensorIndex(*grad),
+                    s, interleaved, head_major);
+              },
+              "CUDA rotary frequency gradient");
+        }
+      },
+      "CUDA rotary gradient");
+  return {dx, df};
+}
+
+REGISTER_STRIDED_KERNEL(Device::DeviceType::kCUDA, RotaryEmbeddingForward,
+                        RotaryEmbeddingForward)
+REGISTER_STRIDED_KERNEL(Device::DeviceType::kCUDA, RotaryEmbeddingBackward,
+                        RotaryEmbeddingBackward)
 
 template <typename T>
 __global__ void TrilForwardKernel(const T *input, T *output, int rows, int cols,

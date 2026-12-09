@@ -12,12 +12,107 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/tensor_index.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+
+std::shared_ptr<Tensor> RotaryEmbeddingForward(
+    const std::shared_ptr<Tensor> &x, const std::shared_ptr<Tensor> &freq,
+    bool interleaved, bool head_major, DataType dtype) {
+  CHECK_EQ(x->Dtype(), DataType::kFLOAT32);
+  CHECK_EQ(dtype, DataType::kFLOAT32);
+  const auto &s = x->Dims();
+  const auto B = s[0], T = s[1], H = s[2], D = s[3];
+  auto shape = head_major ? std::vector<int64_t>{B, H, T, D} : s;
+  auto y = std::make_shared<Tensor>(shape, dtype, x->GetDevice());
+  const auto xi = common::MakeTensorIndex(*x);
+  const auto fi = common::MakeTensorIndex(*freq);
+  const auto *xp = static_cast<const float *>(x->DataPtr());
+  const auto *fp = static_cast<const float *>(freq->DataPtr());
+  auto *yp = static_cast<float *>(y->DataPtr());
+  for (int64_t b = 0; b < B; ++b) {
+    for (int64_t t = 0; t < T; ++t) {
+      for (int64_t h = 0; h < H; ++h) {
+        for (int64_t p = 0; p < D / 2; ++p) {
+          const auto l = interleaved ? 2 * p : p;
+          const auto r = interleaved ? 2 * p + 1 : p + D / 2;
+          const auto xb = ((b * T + t) * H + h) * D;
+          const auto yb =
+              (head_major ? (b * H + h) * T + t : (b * T + t) * H + h) * D;
+          const float a = xp[common::TensorIndexOffset(xi, xb + l)];
+          const float v = xp[common::TensorIndexOffset(xi, xb + r)];
+          const float c = fp[common::TensorIndexOffset(fi, t * D + 2 * p)];
+          const float n = fp[common::TensorIndexOffset(fi, t * D + 2 * p + 1)];
+          yp[yb + l] = a * c - v * n;
+          yp[yb + r] = a * n + v * c;
+        }
+      }
+    }
+  }
+  return y;
+}
+
+std::vector<std::shared_ptr<Tensor>> RotaryEmbeddingBackward(
+    const std::shared_ptr<Tensor> &x, const std::shared_ptr<Tensor> &freq,
+    const std::shared_ptr<Tensor> &grad, bool interleaved, bool head_major,
+    bool need_x, bool need_freq) {
+  CHECK_EQ(x->Dtype(), DataType::kFLOAT32);
+  CHECK_EQ(grad->Dtype(), DataType::kFLOAT32);
+  const auto &s = x->Dims();
+  const auto B = s[0], T = s[1], H = s[2], D = s[3];
+  auto dx =
+      need_x ? std::make_shared<Tensor>(s, DataType::kFLOAT32, x->GetDevice())
+             : nullptr;
+  auto df = need_freq ? std::make_shared<Tensor>(
+                            freq->Dims(), DataType::kFLOAT32, x->GetDevice())
+                      : nullptr;
+  if (df) df->Fill(0.0f);
+  const auto xi = common::MakeTensorIndex(*x);
+  const auto fi = common::MakeTensorIndex(*freq);
+  const auto gi = common::MakeTensorIndex(*grad);
+  const auto *xp = static_cast<const float *>(x->DataPtr());
+  const auto *fp = static_cast<const float *>(freq->DataPtr());
+  const auto *gp = static_cast<const float *>(grad->DataPtr());
+  for (int64_t b = 0; b < B; ++b) {
+    for (int64_t t = 0; t < T; ++t) {
+      for (int64_t h = 0; h < H; ++h) {
+        for (int64_t p = 0; p < D / 2; ++p) {
+          const auto l = interleaved ? 2 * p : p;
+          const auto r = interleaved ? 2 * p + 1 : p + D / 2;
+          const auto xb = ((b * T + t) * H + h) * D;
+          const auto gb =
+              (head_major ? (b * H + h) * T + t : (b * T + t) * H + h) * D;
+          const float ga = gp[common::TensorIndexOffset(gi, gb + l)];
+          const float gv = gp[common::TensorIndexOffset(gi, gb + r)];
+          const float c = fp[common::TensorIndexOffset(fi, t * D + 2 * p)];
+          const float n = fp[common::TensorIndexOffset(fi, t * D + 2 * p + 1)];
+          if (dx) {
+            auto *dp = static_cast<float *>(dx->DataPtr());
+            dp[xb + l] = ga * c + gv * n;
+            dp[xb + r] = gv * c - ga * n;
+          }
+          if (df) {
+            const float a = xp[common::TensorIndexOffset(xi, xb + l)];
+            const float v = xp[common::TensorIndexOffset(xi, xb + r)];
+            auto *dp = static_cast<float *>(df->DataPtr());
+            dp[t * D + 2 * p] += ga * a + gv * v;
+            dp[t * D + 2 * p + 1] += gv * a - ga * v;
+          }
+        }
+      }
+    }
+  }
+  return {dx, df};
+}
+
+REGISTER_STRIDED_KERNEL(Device::DeviceType::kCPU, RotaryEmbeddingForward,
+                        RotaryEmbeddingForward)
+REGISTER_STRIDED_KERNEL(Device::DeviceType::kCPU, RotaryEmbeddingBackward,
+                        RotaryEmbeddingBackward)
 
 std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
                                     int64_t diagonal) {

@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -367,6 +369,107 @@ TEST_P(Qwen3ArchitectureTest, StridedBackwardMatchesAnalyticalGradients) {
               std::make_shared<Tensor>(db.data(), bias->Dims(),
                                        DataType::kFLOAT32, GetDevice()),
               2e-5f);
+}
+
+namespace {
+std::shared_ptr<Tensor> RotaryComposition(const std::shared_ptr<Tensor> &x,
+                                          const std::shared_ptr<Tensor> &freq,
+                                          bool interleaved) {
+  const auto &s = x->Dims();
+  auto cs = freq->View({1, s[1], 1, s[3] / 2, 2});
+  auto c = cs->Slice(-1, 0, 1)->Squeeze(-1);
+  auto n = cs->Slice(-1, 1, 2)->Squeeze(-1);
+  auto l = interleaved ? x->Slice(-1, 0, s[3], 2) : x->Slice(-1, 0, s[3] / 2);
+  auto r =
+      interleaved ? x->Slice(-1, 1, s[3], 2) : x->Slice(-1, s[3] / 2, s[3]);
+  auto a = l * c - r * n;
+  auto b = l * n + r * c;
+  return interleaved ? nn::function::Stack({a, b}, -1)->Flatten(-2)
+                     : nn::function::Concat({a, b}, -1);
+}
+}  // namespace
+
+TEST_P(Qwen3ArchitectureTest, FusedRotaryMatchesCompositionAndGradients) {
+  for (bool interleaved : {false, true}) {
+    for (bool head_major : {false, true}) {
+      for (auto compute : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        if (GetDevice().type() == Device::DeviceType::kCPU &&
+            compute == DataType::kBFLOAT16)
+          continue;
+        AutocastGuard autocast(GetDevice().type(), compute);
+        auto base = Pattern({2, 3, 6, 6}, GetDevice(), DataType::kFLOAT32);
+        auto ref_base = Pattern(base->Dims(), GetDevice(), DataType::kFLOAT32);
+        auto freq_base = Pattern({3, 3, 4}, GetDevice(), DataType::kFLOAT32);
+        auto ref_freq_base =
+            Pattern(freq_base->Dims(), GetDevice(), DataType::kFLOAT32);
+        auto x = base->Slice(2, 1, 5), xr = ref_base->Slice(2, 1, 5);
+        auto f = freq_base->Slice(-1, 1, 4, 2),
+             fr = ref_freq_base->Slice(-1, 1, 4, 2);
+        auto actual = std::get<0>(
+            head_major ? ApplyRotaryEmbeddingForAttention(x, x, f, interleaved)
+                       : ApplyRotaryEmbedding(x, x, f, interleaved));
+        const auto expected_dtype = head_major && compute == DataType::kBFLOAT16
+                                        ? DataType::kBFLOAT16
+                                        : DataType::kFLOAT32;
+        EXPECT_EQ(actual->Dtype(), expected_dtype);
+        auto expected = RotaryComposition(xr, fr, interleaved);
+        if (head_major) expected = expected->Transpose(1, 2);
+        auto rounded = std::make_shared<Tensor>(expected->To(actual->Dtype()));
+        ExpectClose(actual, rounded, 2e-5f);
+        EXPECT_TRUE(actual->IsContiguous());
+        if (head_major) {
+          auto grouped = actual->View({2, 2, 6, 6});
+          EXPECT_EQ(grouped->DataPtr(), actual->DataPtr());
+        }
+        auto seed = Pattern(actual->Dims(), GetDevice(), DataType::kFLOAT32);
+        (actual * seed)->Flatten()->Sum(0)->Backward();
+        (expected * seed)->Flatten()->Sum(0)->Backward();
+        ExpectClose(base->grad(), ref_base->grad(), 3e-5f);
+        ExpectClose(freq_base->grad(), ref_freq_base->grad(), 3e-5f);
+      }
+    }
+  }
+}
+
+TEST_P(Qwen3ArchitectureTest, FusedRotaryPackedBF16AndStridedGradient) {
+  SKIP_CPU();
+  for (bool interleaved : {false, true}) {
+    auto storage = Pattern({2, 3, 4, 12}, GetDevice(), DataType::kBFLOAT16);
+    auto x = storage->Slice(-1, 1, 12, 2);
+    auto freq =
+        Pattern({3, 3, 4}, GetDevice(), DataType::kFLOAT32)->Slice(-1, 1, 4, 2);
+    auto reference_x =
+        std::make_shared<Tensor>(x->To(DataType::kFLOAT32))->RequiresGrad();
+    auto reference_freq = freq->DenseCopy()->RequiresGrad();
+    auto actual = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {GetDevice().type(), "RotaryEmbeddingForward"}, x, freq, interleaved,
+        true, DataType::kBFLOAT16);
+    auto expected = RotaryComposition(reference_x, reference_freq, interleaved)
+                        ->Transpose(1, 2);
+    ExpectClose(actual,
+                std::make_shared<Tensor>(expected->To(DataType::kBFLOAT16)),
+                2e-5f);
+    auto seed = Pattern({2, 4, 6, 3}, GetDevice(), DataType::kFLOAT32)
+                    ->Transpose(-2, -1);
+    auto grads =
+        Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+            {GetDevice().type(), "RotaryEmbeddingBackward"}, x, freq, seed,
+            interleaved, true, true, true);
+    (expected * seed)->Flatten()->Sum(0)->Backward();
+    ExpectClose(grads[0], reference_x->grad(), 3e-5f);
+    ExpectClose(grads[1], reference_freq->grad(), 3e-5f);
+  }
+  auto empty = std::make_shared<Tensor>(std::vector<int64_t>{0, 3, 4, 6},
+                                        DataType::kBFLOAT16, GetDevice());
+  auto freq = Pattern({3, 3, 2}, GetDevice(), DataType::kFLOAT32);
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{0, 4, 3, 6},
+                                       DataType::kFLOAT32, GetDevice());
+  auto result =
+      Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+          {GetDevice().type(), "RotaryEmbeddingBackward"}, empty, freq, grad,
+          false, true, true, true);
+  EXPECT_EQ(result[0]->NumElements(), 0);
+  test::ExpectTensorFloatEqual(result[1], 0.0f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(Qwen3ArchitectureTest);
