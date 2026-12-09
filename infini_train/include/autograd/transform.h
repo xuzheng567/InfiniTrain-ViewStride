@@ -9,7 +9,7 @@
 namespace infini_train {
 class Tensor;
 enum class DataType : int8_t;
-}
+}  // namespace infini_train
 
 namespace infini_train::autograd {
 class RotaryEmbedding : public Function {
