@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include <cmath>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -169,12 +170,13 @@ TEST_P(Qwen3ArchitectureTest, GroupedAttentionMatchesRepeatedKVGradients) {
           dtype == DataType::kBFLOAT16)
         continue;
       AutocastGuard autocast(GetDevice().type(), dtype);
-      auto q = Pattern({2, 3, 4, 4}, GetDevice(), dtype);
-      auto k = Pattern({2, 5, kv_heads, 4}, GetDevice(), dtype);
-      auto v = Pattern({2, 5, kv_heads, 4}, GetDevice(), dtype);
-      auto qr = Pattern(q->Dims(), GetDevice(), dtype);
-      auto kr = Pattern(k->Dims(), GetDevice(), dtype);
-      auto vr = Pattern(v->Dims(), GetDevice(), dtype);
+      // Match mixed-precision training: FP32 leaves, BF16 GEMM compute.
+      auto q = Pattern({2, 3, 4, 4}, GetDevice(), DataType::kFLOAT32);
+      auto k = Pattern({2, 5, kv_heads, 4}, GetDevice(), DataType::kFLOAT32);
+      auto v = Pattern({2, 5, kv_heads, 4}, GetDevice(), DataType::kFLOAT32);
+      auto qr = Pattern(q->Dims(), GetDevice(), DataType::kFLOAT32);
+      auto kr = Pattern(k->Dims(), GetDevice(), DataType::kFLOAT32);
+      auto vr = Pattern(v->Dims(), GetDevice(), DataType::kFLOAT32);
       auto result =
           ScaledDotProductAttention(q->Transpose(1, 2), k->Transpose(1, 2),
                                     v->Transpose(1, 2), kv_heads, nullptr);
@@ -187,7 +189,7 @@ TEST_P(Qwen3ArchitectureTest, GroupedAttentionMatchesRepeatedKVGradients) {
               ->Matmul(RepeatKVHeads(vr->Transpose(1, 2), 4 / kv_heads));
       const float tolerance = dtype == DataType::kBFLOAT16 ? 0.006f : 3e-5f;
       ExpectClose(result, expected, tolerance);
-      auto seed = Pattern(result->Dims(), GetDevice(), dtype);
+      auto seed = Pattern(result->Dims(), GetDevice(), DataType::kFLOAT32);
       (result * seed)->Flatten()->Sum(0)->Backward();
       (expected * seed)->Flatten()->Sum(0)->Backward();
       ExpectClose(q->grad(), qr->grad(), tolerance);
