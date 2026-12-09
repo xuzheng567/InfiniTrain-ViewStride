@@ -747,6 +747,42 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   }
 }
 
+template <typename T, typename Func>
+__global__ void StridedUnaryBackwardKernel(T *output, const T *grad,
+                                           const T *input, Func fn,
+                                           size_t count,
+                                           common::TensorIndex grad_index,
+                                           common::TensorIndex input_index) {
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<size_t>(blockDim.x) * gridDim.x) {
+    const T value =
+        input ? input[common::TensorIndexOffset(input_index, i)] : T(0);
+    output[i] = Mul(grad[common::TensorIndexOffset(grad_index, i)], fn(value));
+  }
+}
+
+template <typename T, typename FuncA, typename FuncB>
+__global__ void StridedBinaryBackwardKernel(
+    T *out_a, T *out_b, float *reduced_b, const T *grad, const T *a, const T *b,
+    FuncA fn_a, FuncB fn_b, size_t count, BroadcastMeta logical,
+    common::TensorIndex grad_index, common::TensorIndex a_index,
+    common::TensorIndex b_index) {
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<size_t>(blockDim.x) * gridDim.x) {
+    const size_t bi = CalcOffset(i, logical.ndim, logical.b_strides,
+                                 logical.b_shape, logical.out_strides);
+    const T av = a ? a[common::TensorIndexOffset(a_index, i)] : T(0);
+    const T bv = b ? b[common::TensorIndexOffset(b_index, bi)] : T(0);
+    const T g = grad[common::TensorIndexOffset(grad_index, i)];
+    out_a[i] = Mul(g, fn_a(av, bv));
+    const T gb = Mul(g, fn_b(av, bv));
+    if (reduced_b)
+      atomicAdd(reduced_b + bi, common::cuda::Cast<float>(gb));
+    else
+      out_b[bi] = gb;
+  }
+}
+
 // launch unary operator's backward kernel
 template <typename T, typename Func, typename... Inputs>
 void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
@@ -761,6 +797,20 @@ void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
 
   T *output_ptr = static_cast<T *>(output->DataPtr());
   const T *grad_ptr = static_cast<const T *>(grad_output->DataPtr());
+
+  const auto input = std::get<0>(std::make_tuple(inputs...));
+  if (!grad_output->IsContiguous() || (input && !input->IsContiguous())) {
+    const size_t count = output->NumElements();
+    if (count == 0) return;
+    const unsigned blocks =
+        static_cast<unsigned>(std::min<size_t>(65535, (count + 255) / 256));
+    StridedUnaryBackwardKernel<<<blocks, 256, 0, cuda_stream>>>(
+        output_ptr, grad_ptr,
+        input ? static_cast<const T *>(input->DataPtr()) : nullptr, func, count,
+        common::MakeTensorIndex(*grad_output),
+        input ? common::MakeTensorIndex(*input) : common::TensorIndex{});
+    return;
+  }
 
   LaunchKernel<T>(
       [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
@@ -1074,6 +1124,49 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
 
   auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
   auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
+
+  if (!grad_output_promoted->IsContiguous() ||
+      (a_promoted && !a_promoted->IsContiguous()) ||
+      (b_promoted && !b_promoted->IsContiguous())) {
+    CHECK(a_dims == grad_output->Dims());
+    const size_t count = grad_a->NumElements();
+    if (count == 0) {
+      grad_b->Fill(0.0f);
+      return {grad_a, grad_b};
+    }
+    const bool reduce = !ShapesEqual(a_dims, b_dims);
+    auto accumulation =
+        reduce ? std::make_shared<Tensor>(b_dims, DataType::kFLOAT32, device)
+               : nullptr;
+    if (accumulation) accumulation->Fill(0.0f);
+    const auto stream =
+        dynamic_cast<core::cuda::CudaStream *>(
+            core::GetDeviceGuardImpl(device.type())->GetStream(device))
+            ->cuda_stream();
+    const unsigned blocks =
+        static_cast<unsigned>(std::min<size_t>(65535, (count + 255) / 256));
+    auto launch = [&]<typename T>() {
+      StridedBinaryBackwardKernel<<<blocks, 256, 0, stream>>>(
+          static_cast<T *>(grad_a->DataPtr()),
+          static_cast<T *>(grad_b->DataPtr()),
+          accumulation ? static_cast<float *>(accumulation->DataPtr())
+                       : nullptr,
+          static_cast<const T *>(grad_output_promoted->DataPtr()),
+          a_promoted ? static_cast<const T *>(a_promoted->DataPtr()) : nullptr,
+          b_promoted ? static_cast<const T *>(b_promoted->DataPtr()) : nullptr,
+          fn_a, fn_b, count, MakeBroadcastMeta(a_dims, b_dims, a_dims),
+          common::MakeTensorIndex(*grad_output_promoted),
+          a_promoted ? common::MakeTensorIndex(*a_promoted)
+                     : common::TensorIndex{},
+          b_promoted ? common::MakeTensorIndex(*b_promoted)
+                     : common::TensorIndex{});
+    };
+    core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+        promoted_type, launch, "CUDA strided binary backward");
+    if (accumulation)
+      grad_b = std::make_shared<Tensor>(accumulation->To(promoted_type));
+    return {grad_a, grad_b};
+  }
 
   // Only Fill(0) when broadcast is needed (atomicAdd requires zero-init).
   // The no-broadcast fast path writes every element directly.
@@ -1551,8 +1644,7 @@ std::shared_ptr<Tensor> SigmoidBackward(
 
 #define REGISTER_CUDA_ELEMENTWISE_KERNEL(kernel_name)                          \
   REGISTER_KERNEL_LAYOUT(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                         infini_train::kernels::cuda::kernel_name,             \
-                         std::string_view(#kernel_name).ends_with("Forward"))
+                         infini_train::kernels::cuda::kernel_name, true)
 
 REGISTER_CUDA_ELEMENTWISE_KERNEL(NegForward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(NegBackward)

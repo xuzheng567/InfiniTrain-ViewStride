@@ -23,6 +23,13 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
 std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
                                       int64_t n_rep);
 
+// Group query rows by KV head so GEMM consumes shared K/V without repeats.
+std::shared_ptr<Tensor> AttentionQueryKey(const std::shared_ptr<Tensor> &q,
+                                          const std::shared_ptr<Tensor> &k);
+std::shared_ptr<Tensor> AttentionProbabilityValue(
+    const std::shared_ptr<Tensor> &probabilities,
+    const std::shared_ptr<Tensor> &v);
+
 // num_gqa_groups is the number of KV heads/groups.
 std::shared_ptr<Tensor> ScaledDotProductAttention(
     const std::shared_ptr<Tensor> &q, const std::shared_ptr<Tensor> &k,

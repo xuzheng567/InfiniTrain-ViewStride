@@ -96,6 +96,41 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
       ->View({B, H * n_rep, T, D});
 }
 
+std::shared_ptr<Tensor> AttentionQueryKey(const std::shared_ptr<Tensor> &q,
+                                          const std::shared_ptr<Tensor> &k) {
+  CHECK_EQ(q->Dims().size(), 4);
+  CHECK_EQ(k->Dims().size(), 4);
+  const auto &qs = q->Dims();
+  const auto &ks = k->Dims();
+  CHECK_EQ(qs[0], ks[0]);
+  CHECK_EQ(qs[3], ks[3]);
+  CHECK_GT(ks[1], 0);
+  CHECK_EQ(qs[1] % ks[1], 0);
+  if (qs[1] == ks[1]) return q->Matmul(k->Transpose(-2, -1));
+  // Adjacent query heads share one KV head. Folding them into GEMM's row
+  // dimension also makes dK sum over the group without an expanded gradient.
+  auto grouped = q->Reshape({qs[0], ks[1], (qs[1] / ks[1]) * qs[2], qs[3]});
+  return grouped->Matmul(k->Transpose(-2, -1))
+      ->View({qs[0], qs[1], qs[2], ks[2]});
+}
+
+std::shared_ptr<Tensor> AttentionProbabilityValue(
+    const std::shared_ptr<Tensor> &probabilities,
+    const std::shared_ptr<Tensor> &v) {
+  CHECK_EQ(probabilities->Dims().size(), 4);
+  CHECK_EQ(v->Dims().size(), 4);
+  const auto &ps = probabilities->Dims();
+  const auto &vs = v->Dims();
+  CHECK_EQ(ps[0], vs[0]);
+  CHECK_EQ(ps[3], vs[2]);
+  CHECK_GT(vs[1], 0);
+  CHECK_EQ(ps[1] % vs[1], 0);
+  if (ps[1] == vs[1]) return probabilities->Matmul(v);
+  auto grouped =
+      probabilities->Reshape({ps[0], vs[1], (ps[1] / vs[1]) * ps[2], ps[3]});
+  return grouped->Matmul(v)->View({ps[0], ps[1], ps[2], vs[3]});
+}
+
 std::shared_ptr<Tensor> ScaledDotProductAttention(
     const std::shared_ptr<Tensor> &q, const std::shared_ptr<Tensor> &k,
     const std::shared_ptr<Tensor> &v, int64_t num_gqa_groups,
@@ -104,18 +139,13 @@ std::shared_ptr<Tensor> ScaledDotProductAttention(
   CHECK_EQ(k->Dims()[1], num_gqa_groups);
   CHECK_EQ(v->Dims()[1], num_gqa_groups);
   CHECK_EQ(num_q_heads % num_gqa_groups, 0);
-  const int64_t n_rep = num_q_heads / num_gqa_groups;
-  // TODO(zbl): Replace the materialized GQA repeat with a kernel that consumes
-  //            KV heads directly.
-  auto k_for_attn = RepeatKVHeads(k, n_rep);
-  auto v_for_attn = RepeatKVHeads(v, n_rep);
   const float scale = static_cast<float>(
       1.0 / std::sqrt(static_cast<double>(q->Dims().back())));
-  auto scores = q->Matmul(k_for_attn->Transpose(-2, -1)) * scale;
+  auto scores = AttentionQueryKey(q, k) * scale;
   if (mask) {
     scores = scores->MaskedFill(mask, std::numeric_limits<float>::lowest());
   }
   auto probs = nn::function::Softmax(scores, -1);
-  return probs->Matmul(v_for_attn);
+  return AttentionProbabilityValue(probs, v);
 }
 }  // namespace infini_train

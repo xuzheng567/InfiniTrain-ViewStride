@@ -223,14 +223,10 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                       q_size_local + 2 * kv_size_local)
                ->View({B, T, KV_local, D});
   if (config_.qk_layernorm) {
-    // Packed QKV slices have gaps between tokens; flattening may need a copy.
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
-            ->View(q_shape);
-
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->Reshape({B * T * KV_local, D})})[0]
-            ->View(k_shape);
+    // RMSNorm reduces the last axis and accepts the packed four-dimensional
+    // views directly, avoiding a copy solely to flatten token/head axes.
+    q = (*modules_[kQNormLayerName])({q})[0];
+    k = (*modules_[kKNormLayerName])({k})[0];
   }
 
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
@@ -247,12 +243,6 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   k = k->Transpose(1, 2);
   v = v->Transpose(1, 2);
 
-  if (!use_context_parallel) {
-    // align n_head in GQA
-    k = RepeatKVHeads(k, n_rep_);
-    v = RepeatKVHeads(v, n_rep_);
-  }
-
   // TODO(zbl): support flash attention later
   // if (flash_) { ... }
 
@@ -262,8 +252,8 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
-    auto att = q->Matmul(k->Transpose(-2, -1)) *
-               (1.0f / std::sqrt(static_cast<float>(D)));
+    auto att =
+        AttentionQueryKey(q, k) * (1.0f / std::sqrt(static_cast<float>(D)));
     if (mask) {
       att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
     } else {
@@ -273,7 +263,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
-    y = att->Matmul(v);
+    y = AttentionProbabilityValue(att, v);
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)
