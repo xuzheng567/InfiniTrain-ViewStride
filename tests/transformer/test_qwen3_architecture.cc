@@ -120,8 +120,8 @@ void ExpectClose(const std::shared_ptr<Tensor> &actual,
   ASSERT_EQ(actual->Dims(), expected->Dims());
   auto a_float = std::make_shared<Tensor>(actual->To(DataType::kFLOAT32));
   auto b_float = std::make_shared<Tensor>(expected->To(DataType::kFLOAT32));
-  auto a = a_float->To(Device());
-  auto b = b_float->To(Device());
+  auto a = a_float->DenseCopy()->To(Device());
+  auto b = b_float->DenseCopy()->To(Device());
   for (int64_t i = 0; i < a.NumElements(); ++i) {
     EXPECT_NEAR(static_cast<const float *>(a.DataPtr())[i],
                 static_cast<const float *>(b.DataPtr())[i], tolerance)
