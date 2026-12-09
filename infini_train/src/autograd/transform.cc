@@ -25,7 +25,7 @@ std::vector<std::shared_ptr<Tensor>> RotaryEmbedding::Forward(
   CHECK_EQ(x->Dims()[3] % 2, 0);
   CHECK_EQ(frequencies->NumElements(), x->Dims()[1] * x->Dims()[3]);
   CHECK(x->GetDevice() == frequencies->GetDevice());
-  CHECK_EQ(frequencies->Dtype(), DataType::kFLOAT32);
+  CHECK(frequencies->Dtype() == DataType::kFLOAT32);
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {x->GetDevice().type(), "RotaryEmbeddingForward"}, x, frequencies,
       interleaved_, head_major_, output_dtype_)};
