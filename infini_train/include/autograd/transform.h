@@ -5,12 +5,31 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/datatype.h"
 
 namespace infini_train {
 class Tensor;
 }
 
 namespace infini_train::autograd {
+class RotaryEmbedding : public Function {
+ public:
+  static constexpr char kType[] = "RotaryEmbeddingFunction";
+  RotaryEmbedding(bool interleaved, bool head_major, DataType output_dtype);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &inputs,
+      const std::vector<std::shared_ptr<Tensor>> &outputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  bool interleaved_;
+  bool head_major_;
+  DataType output_dtype_;
+};
+
 class Tril : public Function {
  public:
   static constexpr char kType[] = "TrilFunction";

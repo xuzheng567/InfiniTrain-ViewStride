@@ -231,16 +231,26 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
 
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
     // q: (B, T, H_local, D), k: (B, T, KV_local, D)
-    std::tie(q, k) =
-        ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
+    if (use_context_parallel) {
+      // Preserve the CP wire/accumulator dtype; the fused compute-dtype output
+      // is currently used only by the local attention path.
+      std::tie(q, k) =
+          ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
+      q = q->Transpose(1, 2);
+      k = k->Transpose(1, 2);
+    } else {
+      std::tie(q, k) = ApplyRotaryEmbeddingForAttention(
+          q, k, freqs_cis, config_.rotary_interleaved);
+    }
+  } else {
+    q = q->Transpose(1, 2);
+    k = k->Transpose(1, 2);
   }
 
   // TODO(zbl): use kv cache during inference
   // if (use_kv_) { ... }
 
-  // (B, T, H_local, D) -> (B, H_local, T, D)
-  q = q->Transpose(1, 2);
-  k = k->Transpose(1, 2);
+  // RoPE already writes head-major Q/K. V remains a zero-copy transpose view.
   v = v->Transpose(1, 2);
 
   // TODO(zbl): support flash attention later

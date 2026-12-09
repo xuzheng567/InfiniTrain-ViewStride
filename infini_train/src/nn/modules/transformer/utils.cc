@@ -10,11 +10,25 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 
 namespace infini_train {
+namespace {
+bool CanFuseRotary(const std::shared_ptr<Tensor> &x,
+                   const std::shared_ptr<Tensor> &freq) {
+  return Dispatcher::Instance().HasKernel(
+             {x->GetDevice().type(), "RotaryEmbeddingForward"}) &&
+         freq->Dtype() == DataType::kFLOAT32 &&
+         (x->Dtype() == DataType::kFLOAT32 ||
+          (x->Dtype() == DataType::kBFLOAT16 &&
+           x->GetDevice().type() == Device::DeviceType::kCUDA));
+}
+}  // namespace
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta, bool use_scaled,
                                            Device device) {
@@ -46,6 +60,14 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &xk,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved) {
+  if (CanFuseRotary(xq, freqs_cis) && CanFuseRotary(xk, freqs_cis)) {
+    return {std::make_shared<autograd::RotaryEmbedding>(
+                rotary_interleaved, false, DataType::kFLOAT32)
+                ->Apply({xq, freqs_cis})[0],
+            std::make_shared<autograd::RotaryEmbedding>(
+                rotary_interleaved, false, DataType::kFLOAT32)
+                ->Apply({xk, freqs_cis})[0]};
+  }
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];
@@ -80,6 +102,29 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   };
 
   return {rotate(xq), rotate(xk)};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+ApplyRotaryEmbeddingForAttention(const std::shared_ptr<Tensor> &xq,
+                                 const std::shared_ptr<Tensor> &xk,
+                                 const std::shared_ptr<Tensor> &freqs_cis,
+                                 bool rotary_interleaved) {
+  const auto context = GetCurrentAutocastContext();
+  auto dtype = DataType::kFLOAT32;
+  if (context.enabled && context.device_type == xq->GetDevice().type() &&
+      context.autocast_dtype == DataType::kBFLOAT16 &&
+      xq->GetDevice().type() == Device::DeviceType::kCUDA)
+    dtype = DataType::kBFLOAT16;
+  if (CanFuseRotary(xq, freqs_cis) && CanFuseRotary(xk, freqs_cis)) {
+    return {std::make_shared<autograd::RotaryEmbedding>(rotary_interleaved,
+                                                        true, dtype)
+                ->Apply({xq, freqs_cis})[0],
+            std::make_shared<autograd::RotaryEmbedding>(rotary_interleaved,
+                                                        true, dtype)
+                ->Apply({xk, freqs_cis})[0]};
+  }
+  auto [q, k] = ApplyRotaryEmbedding(xq, xk, freqs_cis, rotary_interleaved);
+  return {q->Transpose(1, 2), k->Transpose(1, 2)};
 }
 
 std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,

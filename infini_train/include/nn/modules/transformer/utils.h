@@ -20,6 +20,14 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved);
 
+// Produce dense [B,H,T,D] in the attention compute dtype without a separate
+// transpose materialization or FP32-to-BF16 intermediate conversion.
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+ApplyRotaryEmbeddingForAttention(const std::shared_ptr<Tensor> &xq,
+                                 const std::shared_ptr<Tensor> &xk,
+                                 const std::shared_ptr<Tensor> &freqs_cis,
+                                 bool rotary_interleaved);
+
 std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
                                       int64_t n_rep);
 

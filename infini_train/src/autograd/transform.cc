@@ -8,6 +8,46 @@
 #include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::autograd {
+RotaryEmbedding::RotaryEmbedding(bool interleaved, bool head_major,
+                                 DataType output_dtype)
+    : Function(kType),
+      interleaved_(interleaved),
+      head_major_(head_major),
+      output_dtype_(output_dtype) {}
+
+std::vector<std::shared_ptr<Tensor>> RotaryEmbedding::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  CHECK_EQ(inputs.size(), 2);
+  const auto &x = inputs[0];
+  const auto &frequencies = inputs[1];
+  CHECK_EQ(x->Dims().size(), 4);
+  CHECK_GT(x->Dims()[3], 0);
+  CHECK_EQ(x->Dims()[3] % 2, 0);
+  CHECK_EQ(frequencies->NumElements(), x->Dims()[1] * x->Dims()[3]);
+  CHECK(x->GetDevice() == frequencies->GetDevice());
+  CHECK_EQ(frequencies->Dtype(), DataType::kFLOAT32);
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {x->GetDevice().type(), "RotaryEmbeddingForward"}, x, frequencies,
+      interleaved_, head_major_, output_dtype_)};
+}
+
+void RotaryEmbedding::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &inputs,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  ctx_.SaveForBackward(inputs);
+}
+
+std::vector<std::shared_ptr<Tensor>> RotaryEmbedding::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const auto saved = ctx_.GetSavedTensors();
+  const bool need_x = ctx_.needs_input_grad()[0];
+  const bool need_freq = ctx_.needs_input_grad()[1];
+  return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+      {saved[0]->GetDevice().type(), "RotaryEmbeddingBackward"}, saved[0],
+      saved[1], grad_outputs.at(0), interleaved_, head_major_, need_x,
+      need_freq);
+}
+
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
