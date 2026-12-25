@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <iomanip>
@@ -470,6 +471,64 @@ TEST_P(TensorViewTest, SingletonExpandedMatricesUseCanonicalBlasLayout) {
   auto matrix = scalar->Expand({1, 1});
   EXPECT_TRUE(matrix->IsContiguous());
   Expect(matrix->Matmul(matrix), {4});
+}
+
+TEST_P(TensorViewTest, DenseCopiesRespectOffsetPaddedAndInterleavedViews) {
+  auto base = Sequence(GetDevice(), {4, 3, 8});
+  auto sparse = base->Slice(0, 1, 4, 2)->Slice(2, 1, 8, 2);
+  std::vector<float> expected;
+  for (int64_t row : {1, 3})
+    for (int64_t head = 0; head < 3; ++head)
+      for (int64_t col : {1, 3, 5, 7})
+        expected.push_back(row * 24 + head * 8 + col);
+  auto copied = sparse->DenseCopy();
+  EXPECT_TRUE(copied->IsContiguous());
+  EXPECT_NE(&copied->Storage(), &base->Storage());
+  Expect(copied, expected);
+  Expect(base->Narrow(0, 1, 2)->Transpose(1, 2)->DenseCopy(),
+         Values(base->Narrow(0, 1, 2)->Transpose(1, 2)));
+  auto irregular =
+      std::make_shared<Tensor>(*base, TensorLayout({2, 2}, {5, 2}, 1));
+  Expect(irregular->DenseCopy(), {1, 3, 6, 8});
+  Expect(base->Slice(2, 1, 1)->DenseCopy(), {});
+  if (IsAccelerator()) {
+    auto bf16 = std::make_shared<Tensor>(base->To(DataType::kBFLOAT16));
+    Expect(bf16->Slice(0, 1, 4, 2)->Slice(2, 1, 8, 2)->DenseCopy(), expected);
+  }
+}
+
+TEST_P(TensorViewTest, DenseCopiesPreserveFloatingPointPayloads) {
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    if (!IsAccelerator() && dtype == DataType::kBFLOAT16) continue;
+    const auto width = kDataTypeToSize.at(dtype);
+    const std::vector<uint32_t> fp32 = {
+        0x7fc01234, 0xffc05678, 0x80000000, 0x00000000, 0x7f800000, 0xff800000,
+        0x7f801234, 0xff805678, 0x3f800000, 0xbf800000, 0x00000001, 0x80000001};
+    const std::vector<uint16_t> bf16 = {0x7fc1, 0xffc2, 0x8000, 0x0000,
+                                        0x7f80, 0xff80, 0x7f81, 0xff82,
+                                        0x3f80, 0xbf80, 0x0001, 0x8001};
+    Tensor cpu({3, 4}, dtype);
+    const void *bits = dtype == DataType::kFLOAT32
+                           ? static_cast<const void *>(fp32.data())
+                           : static_cast<const void *>(bf16.data());
+    std::memcpy(cpu.DataPtr(), bits, 12 * width);
+    auto source = std::make_shared<Tensor>(cpu.To(GetDevice()));
+    for (bool transpose : {false, true}) {
+      auto view = source->Narrow(0, 1, 2);
+      view = transpose ? view->Transpose(0, 1) : view->Slice(1, 1, 4, 2);
+      auto packed = view->DenseCopy()->To(Device());
+      core::GetDeviceGuardImpl(GetDevice().type())
+          ->SynchronizeDevice(GetDevice());
+      const auto *actual = static_cast<const uint8_t *>(packed.DataPtr());
+      const auto *expected = static_cast<const uint8_t *>(bits);
+      for (size_t i = 0; i < view->NumElements(); ++i) {
+        const auto index =
+            transpose ? 4 + (i % 2) * 4 + i / 2 : 5 + (i / 2) * 4 + (i % 2) * 2;
+        for (size_t byte = 0; byte < width; ++byte)
+          EXPECT_EQ(actual[i * width + byte], expected[index * width + byte]);
+      }
+    }
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(TensorViewTest);

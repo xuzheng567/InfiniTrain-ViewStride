@@ -193,10 +193,14 @@ void Stack::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Stack::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
-
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "StackBackward"}, input_dims_, dim_, grad_output)};
+  const int64_t rank = grad_output->Dims().size();
+  const int64_t dim = dim_ < 0 ? dim_ + rank : dim_;
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, rank);
+  std::vector<std::shared_ptr<Tensor>> gradients;
+  for (int64_t i = 0; i < grad_output->Dims()[dim]; ++i)
+    gradients.push_back(grad_output->Narrow(dim, i, 1)->Squeeze(dim));
+  return gradients;
 }
 
 std::vector<std::shared_ptr<Tensor>> Concat::Forward(
@@ -219,11 +223,17 @@ void Concat::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Concat::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
-
-  auto device = grad_output->GetDevice().type();
-  auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatBackward"});
-  return kernel.Call<std::vector<std::shared_ptr<Tensor>>>(
-      grad_output, input_dims_list_, dim_);
+  const int64_t rank = grad_output->Dims().size();
+  const int64_t dim = dim_ < 0 ? dim_ + rank : dim_;
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, rank);
+  int64_t offset = 0;
+  std::vector<std::shared_ptr<Tensor>> gradients;
+  for (const auto &dims : input_dims_list_) {
+    gradients.push_back(grad_output->Narrow(dim, offset, dims[dim]));
+    offset += dims[dim];
+  }
+  return gradients;
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Forward(

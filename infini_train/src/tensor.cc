@@ -70,6 +70,82 @@ TensorLayout DenseAliasLayout(const Tensor &tensor, size_t byte_offset,
   return result;
 }
 
+// Reuse legacy data-movement kernels when an extension backend lacks
+// StridedCopy. The source aliases below only describe existing storage; no
+// intermediate data buffer is allocated before the one required dense result.
+std::shared_ptr<Tensor> DenseCopyWithTransform(const Tensor &tensor) {
+  auto &dispatcher = Dispatcher::Instance();
+  const auto device = tensor.GetDevice().type();
+  if (tensor.NumElements() == 0 || tensor.IsContiguous() ||
+      tensor.Dims().size() > 8 ||
+      (tensor.Dtype() != DataType::kFLOAT32 &&
+       tensor.Dtype() != DataType::kBFLOAT16) ||
+      dispatcher.HasKernel({device, "StridedCopy"}))
+    return nullptr;
+
+  core::DeviceGuard guard(tensor.GetDevice());
+  if (dispatcher.HasKernel({device, "TransposeForward"})) {
+    for (size_t i = 0; i < tensor.Dims().size(); ++i) {
+      for (size_t j = i + 1; j < tensor.Dims().size(); ++j) {
+        auto layout = tensor.Layout().Transpose(i, j);
+        if (!layout.IsContiguous()) continue;
+        auto source = std::make_shared<Tensor>(tensor, layout);
+        return dispatcher.Call<std::shared_ptr<Tensor>>(
+            {device, "TransposeForward"}, source, static_cast<int64_t>(i),
+            static_cast<int64_t>(j));
+      }
+    }
+  }
+
+  if (!dispatcher.HasKernel({device, "SliceForward"})) return nullptr;
+  std::vector<int64_t> sizes, strides;
+  for (size_t i = 0; i < tensor.Dims().size(); ++i) {
+    if (tensor.Dims()[i] == 1) continue;
+    if (tensor.Strides()[i] <= 0) return nullptr;
+    sizes.push_back(tensor.Dims()[i]);
+    strides.push_back(tensor.Strides()[i]);
+  }
+  if (sizes.empty()) return nullptr;
+  // An omitted innermost lane (e.g. even/odd RoPE elements) is another
+  // singleton slice of a dense storage view, not a packed temporary.
+  if (strides.back() != 1) {
+    sizes.push_back(1);
+    strides.push_back(1);
+  }
+  if (sizes.size() > 8) return nullptr;
+  std::vector<int64_t> envelope(sizes.size());
+  envelope[0] = sizes[0];
+  for (size_t i = 1; i < sizes.size(); ++i) {
+    if (strides[i - 1] % strides[i] != 0) return nullptr;
+    envelope[i] = strides[i - 1] / strides[i];
+    if (envelope[i] < sizes[i]) return nullptr;
+  }
+  const auto first_stride = static_cast<size_t>(strides[0]);
+  const auto offset =
+      tensor.StorageOffset() - tensor.StorageOffset() % first_stride;
+  const auto capacity =
+      tensor.Storage().Size() / kDataTypeToSize.at(tensor.Dtype());
+  if (offset > capacity ||
+      static_cast<size_t>(sizes[0]) > (capacity - offset) / first_stride)
+    return nullptr;
+  std::vector<int64_t> starts(sizes.size()), ends(sizes.size());
+  auto remainder = tensor.StorageOffset() - offset;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    starts[i] = remainder / strides[i];
+    remainder %= strides[i];
+    if (sizes[i] > envelope[i] - starts[i]) return nullptr;
+    ends[i] = starts[i] + sizes[i];
+  }
+  const TensorLayout dense(envelope);
+  auto source = std::make_shared<Tensor>(
+      tensor, TensorLayout(envelope, dense.Strides(), offset));
+  auto result = dispatcher.Call<std::shared_ptr<Tensor>>(
+      {device, "SliceForward"}, source, starts, ends,
+      std::vector<int64_t>(sizes.size(), 1));
+  return std::make_shared<Tensor>(*result,
+                                  result->Layout().View(tensor.Dims()));
+}
+
 }  // namespace
 
 PrintOptions &PrintOptions::Get() {
@@ -655,6 +731,10 @@ std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
 }
 
 std::shared_ptr<Tensor> Tensor::DenseCopy() const {
+  if (auto result = DenseCopyWithTransform(*this)) {
+    result->sequence_parallel_ = sequence_parallel_;
+    return result;
+  }
   auto result = std::make_shared<Tensor>(Dims(), Dtype(), GetDevice());
   result->CopyFrom(*this);
   result->sequence_parallel_ = sequence_parallel_;

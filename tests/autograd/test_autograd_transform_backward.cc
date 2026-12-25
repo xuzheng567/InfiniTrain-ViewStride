@@ -67,6 +67,8 @@ TEST_P(AutogradTransformBackwardTest, StackBackwardValues) {
       grad_values.data(), outputs[0]->Dims(), DataType::kFLOAT32, GetDevice());
   auto grad_inputs = stack->Backward({grad_output});
   ASSERT_EQ(grad_inputs.size(), 2);
+  EXPECT_EQ(&grad_inputs[0]->Storage(), &grad_output->Storage());
+  EXPECT_EQ(&grad_inputs[1]->Storage(), &grad_output->Storage());
   test::ExpectTensorFloatEqual(grad_inputs[0],
                                {0.0f, 1.0f, 2.0f, 6.0f, 7.0f, 8.0f});
   test::ExpectTensorFloatEqual(grad_inputs[1],
@@ -88,8 +90,44 @@ TEST_P(AutogradTransformBackwardTest, ConcatBackwardValues) {
       grad_values.data(), outputs[0]->Dims(), DataType::kFLOAT32, GetDevice());
   auto grad_inputs = concat->Backward({grad_output});
   ASSERT_EQ(grad_inputs.size(), 2);
+  EXPECT_EQ(&grad_inputs[0]->Storage(), &grad_output->Storage());
+  EXPECT_EQ(&grad_inputs[1]->Storage(), &grad_output->Storage());
   test::ExpectTensorFloatEqual(grad_inputs[0], {0.0f, 1.0f, 3.0f, 4.0f});
   test::ExpectTensorFloatEqual(grad_inputs[1], {2.0f, 5.0f});
+}
+
+TEST_P(AutogradTransformBackwardTest, PartitionGradientsKeepStridesAndOffsets) {
+  std::vector<float> values(24);
+  std::iota(values.begin(), values.end(), 0.0f);
+  auto storage =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{4, 6},
+                               DataType::kFLOAT32, GetDevice());
+  auto seed = storage->Narrow(0, 1, 2)->Transpose(0, 1);
+  auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 2},
+                                    DataType::kFLOAT32, GetDevice());
+  auto b = std::make_shared<Tensor>(std::vector<int64_t>{4, 2},
+                                    DataType::kFLOAT32, GetDevice());
+  a->Fill(0.0f);
+  b->Fill(0.0f);
+  auto concat = std::make_shared<autograd::Concat>(-2);
+  concat->Apply({a, b});
+  auto pieces = concat->Backward({seed});
+  EXPECT_EQ(&pieces[1]->Storage(), &storage->Storage());
+  EXPECT_EQ(pieces[1]->StorageOffset(), 8);
+  EXPECT_EQ(pieces[1]->Strides(), seed->Strides());
+  test::ExpectTensorFloatEqual(pieces[0], {6, 12, 7, 13});
+  test::ExpectTensorFloatEqual(pieces[1], {8, 14, 9, 15, 10, 16, 11, 17});
+
+  auto stacked_seed = seed->View({3, 2, 2});
+  auto stack = std::make_shared<autograd::Stack>(-1);
+  auto gradients = stack->Backward({stacked_seed});
+  ASSERT_EQ(gradients.size(), 2);
+  EXPECT_EQ(&gradients[0]->Storage(), &storage->Storage());
+  EXPECT_EQ(gradients[1]->StorageOffset(), 12);
+  test::ExpectTensorFloatEqual(gradients[0], {6, 7, 8, 9, 10, 11});
+  test::ExpectTensorFloatEqual(gradients[1], {12, 13, 14, 15, 16, 17});
+  test::ExpectTensorFloatEqual(seed,
+                               {6, 12, 7, 13, 8, 14, 9, 15, 10, 16, 11, 17});
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradTransformBackwardTest);
