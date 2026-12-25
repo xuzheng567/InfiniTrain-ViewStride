@@ -84,28 +84,42 @@ std::shared_ptr<Tensor> DenseCopyWithTransform(const Tensor &tensor) {
     return nullptr;
 
   core::DeviceGuard guard(tensor.GetDevice());
+  std::vector<int64_t> sizes, strides;
+  for (size_t i = 0; i < tensor.Dims().size(); ++i) {
+    const auto size = tensor.Dims()[i];
+    const auto stride = tensor.Strides()[i];
+    if (size == 1) continue;
+    if (stride <= 0) return nullptr;
+    // Collapse only affine adjacent axes. A multi-axis permutation may then
+    // become a single matrix transpose without allocating an intermediate.
+    if (!sizes.empty() && strides.back() % size == 0 &&
+        strides.back() / size == stride &&
+        sizes.back() <= std::numeric_limits<int64_t>::max() / size) {
+      sizes.back() *= size;
+      strides.back() = stride;
+    } else {
+      sizes.push_back(size);
+      strides.push_back(stride);
+    }
+  }
+  if (sizes.empty()) return nullptr;
+  const TensorLayout compact(sizes, strides, tensor.StorageOffset());
   if (dispatcher.HasKernel({device, "TransposeForward"})) {
-    for (size_t i = 0; i < tensor.Dims().size(); ++i) {
-      for (size_t j = i + 1; j < tensor.Dims().size(); ++j) {
-        auto layout = tensor.Layout().Transpose(i, j);
+    for (size_t i = 0; i < sizes.size(); ++i) {
+      for (size_t j = i + 1; j < sizes.size(); ++j) {
+        auto layout = compact.Transpose(i, j);
         if (!layout.IsContiguous()) continue;
         auto source = std::make_shared<Tensor>(tensor, layout);
-        return dispatcher.Call<std::shared_ptr<Tensor>>(
+        auto result = dispatcher.Call<std::shared_ptr<Tensor>>(
             {device, "TransposeForward"}, source, static_cast<int64_t>(i),
             static_cast<int64_t>(j));
+        return std::make_shared<Tensor>(*result,
+                                        result->Layout().View(tensor.Dims()));
       }
     }
   }
 
   if (!dispatcher.HasKernel({device, "SliceForward"})) return nullptr;
-  std::vector<int64_t> sizes, strides;
-  for (size_t i = 0; i < tensor.Dims().size(); ++i) {
-    if (tensor.Dims()[i] == 1) continue;
-    if (tensor.Strides()[i] <= 0) return nullptr;
-    sizes.push_back(tensor.Dims()[i]);
-    strides.push_back(tensor.Strides()[i]);
-  }
-  if (sizes.empty()) return nullptr;
   // An omitted innermost lane (e.g. even/odd RoPE elements) is another
   // singleton slice of a dense storage view, not a packed temporary.
   if (strides.back() != 1) {

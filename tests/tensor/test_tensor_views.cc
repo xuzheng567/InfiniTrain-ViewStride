@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -495,6 +496,52 @@ TEST_P(TensorViewTest, DenseCopiesRespectOffsetPaddedAndInterleavedViews) {
     auto bf16 = std::make_shared<Tensor>(base->To(DataType::kBFLOAT16));
     Expect(bf16->Slice(0, 1, 4, 2)->Slice(2, 1, 8, 2)->DenseCopy(), expected);
   }
+}
+
+TEST_P(TensorViewTest, MultiAxisReshapeKeepsAffineGroupsAndGradients) {
+  auto base = Sequence(GetDevice(), {3, 4, 2, 3})->RequiresGrad();
+  auto permuted = base->Narrow(0, 1, 2)->Permute({0, 2, 3, 1});
+  auto grouped = permuted->Reshape({2, 6, 4});
+  EXPECT_EQ(&grouped->Storage(), &base->Storage());
+  EXPECT_EQ(grouped->StorageOffset(), 24);
+  EXPECT_EQ(grouped->Strides(), (std::vector<int64_t>{24, 1, 6}));
+  auto flat = permuted->Reshape({2, 24});
+  EXPECT_TRUE(flat->IsContiguous());
+  EXPECT_NE(&flat->Storage(), &base->Storage());
+  std::vector<float> expected, gradient(72, 0.0f);
+  for (int64_t batch : {1, 2})
+    for (int64_t head = 0; head < 2; ++head)
+      for (int64_t lane = 0; lane < 3; ++lane)
+        for (int64_t token = 0; token < 4; ++token) {
+          const auto index = batch * 24 + token * 6 + head * 3 + lane;
+          gradient[index] = 1.0f + expected.size() * 0.03125f;
+          expected.push_back(index);
+        }
+  Expect(flat, expected);
+  auto weights = Sequence(GetDevice(), {2, 24}, 0.03125f, 1.0f);
+  SumAll(flat->Mul(weights))->Backward();
+  Expect(base->grad(), gradient);
+}
+
+TEST_P(TensorViewTest, SliceBackwardShapeArgumentStaysMetadataOnly) {
+  auto seed = Sequence(GetDevice(), {2, 3});
+  auto shape = std::make_shared<Tensor>(
+      *seed, TensorLayout({4, 6}, {0, 0}, seed->StorageOffset()));
+  auto *original = shape.get();
+  FeedbackCapture feedback;
+  KernelLayoutGuard layout("SliceBackward", false);
+  layout.Prepare(1, shape);
+  EXPECT_EQ(shape.get(), original);
+  EXPECT_EQ(&shape->Storage(), &seed->Storage());
+  EXPECT_TRUE(feedback.events.empty());
+}
+
+TEST_P(TensorViewTest, SliceBackwardAcceptsVeryLargePositiveStep) {
+  auto base = Sequence(GetDevice(), {2, 3})->RequiresGrad();
+  auto view = base->Slice(1, 0, 3, std::numeric_limits<int64_t>::max());
+  Expect(view, {0, 3});
+  SumAll(view)->Backward();
+  Expect(base->grad(), {1, 0, 0, 1, 0, 0});
 }
 
 TEST_P(TensorViewTest, DenseCopiesPreserveFloatingPointPayloads) {

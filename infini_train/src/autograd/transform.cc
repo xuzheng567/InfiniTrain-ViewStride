@@ -1,7 +1,13 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <stddef.h>
+
+#include <algorithm>
+#include <limits>
+
 #include "glog/logging.h"
 
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -254,6 +260,45 @@ void Slice::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Slice::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad = grad_outputs.at(0);
+  const auto sliced = TensorLayout(input_dims_).Slice(starts_, ends_, steps_);
+  CHECK(grad->Dims() == sliced.Sizes());
+  if (sliced.Sizes() == input_dims_) return {grad->Detach()};
+
+  auto &dispatcher = Dispatcher::Instance();
+  const auto device = grad->GetDevice();
+  if (grad->NumElements() != 0 && input_dims_.size() <= 8 &&
+      (grad->Dtype() == DataType::kFLOAT32 ||
+       grad->Dtype() == DataType::kBFLOAT16) &&
+      !dispatcher.HasKernel({device.type(), "StridedCopy"}) &&
+      dispatcher.HasKernel({device.type(), "SliceBackward"})) {
+    core::DeviceGuard guard(device);
+    std::vector<int64_t> starts, ends;
+    bool safe_extents = true;
+    for (size_t dim = 0; dim < input_dims_.size(); ++dim) {
+      const auto size = input_dims_[dim];
+      const auto normalize = [size](int64_t index) {
+        if (index < 0) index += size;
+        return std::clamp<int64_t>(index, 0, size);
+      };
+      starts.push_back(normalize(starts_[dim]));
+      ends.push_back(normalize(ends_[dim]));
+      // Legacy kernels use (length + step - 1) for ceiling division. Keep
+      // unusually large valid steps on the checked-layout fallback path.
+      safe_extents &= steps_[dim] <= std::numeric_limits<int64_t>::max() -
+                                         (ends.back() - starts.back());
+    }
+    // Legacy SliceBackward reads only input shape/device. Reuse the gradient
+    // storage for that metadata instead of retaining input activations or
+    // allocating a second full-size buffer for an unused data argument.
+    if (safe_extents) {
+      auto shape = std::make_shared<Tensor>(
+          *grad,
+          TensorLayout(input_dims_, std::vector<int64_t>(input_dims_.size(), 0),
+                       grad->StorageOffset()));
+      return {dispatcher.Call<std::shared_ptr<Tensor>>(
+          {device.type(), "SliceBackward"}, grad, shape, starts, ends, steps_)};
+    }
+  }
   auto result =
       std::make_shared<Tensor>(input_dims_, grad->Dtype(), grad->GetDevice());
   result->Fill(0.0f);

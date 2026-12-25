@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <initializer_list>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -128,6 +129,55 @@ TEST_P(AutogradTransformBackwardTest, PartitionGradientsKeepStridesAndOffsets) {
   test::ExpectTensorFloatEqual(gradients[1], {12, 13, 14, 15, 16, 17});
   test::ExpectTensorFloatEqual(seed,
                                {6, 12, 7, 13, 8, 14, 9, 15, 10, 16, 11, 17});
+}
+
+TEST_P(AutogradTransformBackwardTest, FullSliceBackwardReusesStridedSeed) {
+  auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                        DataType::kFLOAT32, GetDevice());
+  input->Fill(0.0f);
+  auto slice = std::make_shared<autograd::Slice>(std::vector<int64_t>{-100, 0},
+                                                 std::vector<int64_t>{100, 3},
+                                                 std::vector<int64_t>{1, 1});
+  slice->Apply({input});
+  std::vector<float> values(15);
+  std::iota(values.begin(), values.end(), 0.0f);
+  auto storage =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{3, 5},
+                               DataType::kFLOAT32, GetDevice());
+  auto seed = storage->Narrow(0, 1, 2)->Narrow(1, 1, 3);
+  auto gradients = slice->Backward({seed});
+  ASSERT_EQ(gradients.size(), 1);
+  EXPECT_EQ(&gradients[0]->Storage(), &seed->Storage());
+  EXPECT_EQ(gradients[0]->StorageOffset(), seed->StorageOffset());
+  EXPECT_EQ(gradients[0]->Strides(), seed->Strides());
+  test::ExpectTensorFloatEqual(gradients[0], {6, 7, 8, 11, 12, 13});
+}
+
+TEST_P(AutogradTransformBackwardTest, SliceBackwardClipsBoundsAndKeepsHoles) {
+  std::vector<float> values(20);
+  std::iota(values.begin(), values.end(), 0.0f);
+  auto original =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{4, 5},
+                               DataType::kFLOAT32, GetDevice());
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    if (!IsAccelerator() && dtype == DataType::kBFLOAT16) continue;
+    auto input = std::make_shared<Tensor>(std::vector<int64_t>{3, 6}, dtype,
+                                          GetDevice());
+    input->Fill(0.0f);
+    auto slice = std::make_shared<autograd::Slice>(
+        std::vector<int64_t>{-99, -5}, std::vector<int64_t>{99, 99},
+        std::vector<int64_t>{2, 2});
+    slice->Apply({input});
+    auto storage = std::make_shared<Tensor>(original->To(dtype));
+    auto seed = storage->Narrow(0, 1, 2)->Narrow(1, 1, 3);
+    auto result = slice->Backward({seed})[0];
+    auto fp32 = std::make_shared<Tensor>(result->To(DataType::kFLOAT32));
+    test::ExpectTensorFloatEqual(
+        fp32, {0, 6, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 0, 11, 0, 12, 0, 13});
+    test::ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(seed->To(DataType::kFLOAT32)),
+        {6, 7, 8, 11, 12, 13});
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradTransformBackwardTest);

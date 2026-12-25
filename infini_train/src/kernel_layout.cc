@@ -27,6 +27,9 @@ KernelLayoutGuard::KernelLayoutGuard(std::string_view kernel,
 void KernelLayoutGuard::Prepare(size_t argument,
                                 std::shared_ptr<Tensor> &tensor) {
   if (!tensor) return;
+  // Slice differentiation only needs this argument's shape/device. In
+  // particular, a shape-only broadcast alias must not be materialized.
+  if (kernel_ == "SliceBackward" && argument == 1) return;
   const bool write = IsWriteArgument(kernel_, argument) && !supports_strides_;
   if (write && !tensor->IsContiguous() && !tensor->Layout().IsNonOverlapping())
     throw std::invalid_argument("Cannot update an overlapping tensor layout");
