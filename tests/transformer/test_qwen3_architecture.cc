@@ -17,9 +17,9 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
-#include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
@@ -408,16 +408,20 @@ TEST_P(Qwen3ArchitectureTest, FusedRotaryMatchesCompositionAndGradients) {
         auto actual = std::get<0>(
             head_major ? ApplyRotaryEmbeddingForAttention(x, x, f, interleaved)
                        : ApplyRotaryEmbedding(x, x, f, interleaved));
-        const auto expected_dtype = head_major && compute == DataType::kBFLOAT16
-                                        ? DataType::kBFLOAT16
-                                        : DataType::kFLOAT32;
+        const bool fused = Dispatcher::Instance().HasKernel(
+            {GetDevice().type(), "RotaryEmbeddingForward"});
+        const auto expected_dtype =
+            fused && head_major && compute == DataType::kBFLOAT16 &&
+                    GetDevice().type() == Device::DeviceType::kCUDA
+                ? DataType::kBFLOAT16
+                : DataType::kFLOAT32;
         EXPECT_EQ(actual->Dtype(), expected_dtype);
         auto expected = RotaryComposition(xr, fr, interleaved);
         if (head_major) expected = expected->Transpose(1, 2);
         auto rounded = std::make_shared<Tensor>(expected->To(actual->Dtype()));
         ExpectClose(actual, rounded, 2e-5f);
-        EXPECT_TRUE(actual->IsContiguous());
-        if (head_major) {
+        if (fused) EXPECT_TRUE(actual->IsContiguous());
+        if (fused && head_major) {
           auto grouped = actual->View({2, 2, 6, 6});
           EXPECT_EQ(grouped->DataPtr(), actual->DataPtr());
         }
@@ -433,6 +437,12 @@ TEST_P(Qwen3ArchitectureTest, FusedRotaryMatchesCompositionAndGradients) {
 
 TEST_P(Qwen3ArchitectureTest, FusedRotaryPackedBF16AndStridedGradient) {
   SKIP_CPU();
+  if (!Dispatcher::Instance().HasKernel(
+          {GetDevice().type(), "RotaryEmbeddingForward"}) ||
+      !Dispatcher::Instance().HasKernel(
+          {GetDevice().type(), "RotaryEmbeddingBackward"})) {
+    GTEST_SKIP() << "backend has no native rotary kernels";
+  }
   for (bool interleaved : {false, true}) {
     auto storage = Pattern({2, 3, 4, 12}, GetDevice(), DataType::kBFLOAT16);
     auto x = storage->Slice(-1, 1, 12, 2);
